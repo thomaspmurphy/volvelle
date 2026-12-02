@@ -2,13 +2,19 @@
 
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
+use ratatui::buffer::Buffer;
 
 use crate::app::App;
-use crate::draw;
+use crate::draw::{self, Mark};
 
 /// Draws `app` as the viewer would at `width` columns and returns the body
 /// as lines. Without `height` the whole view is shown; with one, a last line
 /// says how many rows were cut.
+///
+/// What only colour shows is spelled out: `▸` replaces the cell left of the
+/// focused atom, a progress bar's unfilled part is `░`, a placeholder is
+/// `‹in angle quotes›`, and tones that carry meaning, disabled buttons and
+/// a graph's current node are noted after the row's right edge.
 pub fn render(app: &mut App, width: u16, height: Option<u16>) -> anyhow::Result<String> {
     let natural = draw::natural_height(app, width).max(1);
     let rows = height.unwrap_or(natural).min(u16::MAX - 1);
@@ -16,11 +22,16 @@ pub fn render(app: &mut App, width: u16, height: Option<u16>) -> anyhow::Result<
     // on the environment (libraries, herdr zoom) and mean nothing off a TTY.
     let mut term = Terminal::new(TestBackend::new(width, rows + 1))?;
     term.draw(|f| draw::draw(f, app))?;
-    let buf = term.backend().buffer();
+    let mut buf = term.backend().buffer().clone();
+    let notes = mark(&mut buf, &app.marks);
     let mut lines: Vec<String> = (0..rows)
         .map(|y| {
             let line: String = (0..width).map(|x| buf[(x, y)].symbol()).collect();
-            line.trim_end().to_string()
+            let line = line.trim_end();
+            match notes.get(&y) {
+                Some(n) => format!("{line:width$}  ← {}", note_text(n), width = width as usize),
+                None => line.to_string(),
+            }
         })
         .collect();
     while lines.last().is_some_and(String::is_empty) {
@@ -30,6 +41,75 @@ pub fn render(app: &mut App, width: u16, height: Option<u16>) -> anyhow::Result<
         lines.push(format!("({} more rows)", natural - rows));
     }
     Ok(lines.join("\n"))
+}
+
+/// A row's notes, in order of first appearance: each atom's name, if any,
+/// and what is said of it.
+type Notes = Vec<(Option<String>, Vec<&'static str>)>;
+
+/// Writes the in-place marks into `buf` and returns the notes for each row.
+fn mark(buf: &mut Buffer, marks: &[Mark]) -> std::collections::BTreeMap<u16, Notes> {
+    let area = buf.area;
+    for y in area.top()..area.bottom() {
+        for x in area.left()..area.right() {
+            if is_track(buf, x, y) && !beside_label(buf, x, y) {
+                buf[(x, y)].set_symbol("░");
+            }
+        }
+    }
+    let mut notes = std::collections::BTreeMap::<u16, Notes>::new();
+    let mut note = |y: u16, name: &Option<String>, what: &'static str| {
+        let row = notes.entry(y).or_default();
+        match row.iter_mut().find(|(n, _)| n == name) {
+            Some((_, w)) if !w.contains(&what) => w.push(what),
+            Some(_) => {}
+            None => row.push((name.clone(), vec![what])),
+        }
+    };
+    for m in marks {
+        match m {
+            Mark::Placeholder { row, len } => {
+                let mut cells = vec![ratatui::buffer::Cell::new("‹")];
+                cells.extend((0..*len).map(|i| buf[(row.x + i, row.y)].clone()));
+                cells.push(ratatui::buffer::Cell::new("›"));
+                for (i, c) in cells.into_iter().take(row.width as usize).enumerate() {
+                    buf[(row.x + i as u16, row.y)] = c;
+                }
+            }
+            Mark::Focus { at, .. } if at.x > area.x => {
+                buf[(at.x - 1, at.y)].set_symbol("▸");
+            }
+            Mark::Focus { at, name } => note(at.y, name, "focused"),
+            Mark::Note { at, name, what } => note(at.y, name, what),
+        }
+    }
+    notes
+}
+
+fn is_track(buf: &Buffer, x: u16, y: u16) -> bool {
+    let c = &buf[(x, y)];
+    c.bg == draw::TRACK && c.symbol() == " "
+}
+
+/// Keeps a space between a progress bar's label and its track, and between
+/// the label's words.
+fn beside_label(buf: &Buffer, x: u16, y: u16) -> bool {
+    let label = |x: u16| {
+        let c = &buf[(x, y)];
+        c.bg == draw::TRACK && !matches!(c.symbol(), " " | "█" | "░")
+    };
+    (x > buf.area.left() && label(x - 1)) || (x + 1 < buf.area.right() && label(x + 1))
+}
+
+fn note_text(notes: &Notes) -> String {
+    notes
+        .iter()
+        .map(|(name, what)| match name {
+            Some(n) => format!("{n}: {}", what.join(", ")),
+            None => what.join(", "),
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
 }
 
 #[cfg(test)]
@@ -51,6 +131,132 @@ mod tests {
     fn deploy_matches_its_snapshot() {
         let text = example("deploy.json", None, 60, None);
         assert_eq!(text, include_str!("snapshots/deploy.txt").trim_end());
+    }
+
+    fn spec_app(spec: serde_json::Value) -> App {
+        let mut app = App::default();
+        app.render_with(
+            "main".into(),
+            volvelle_schema::parse_spec(spec).unwrap(),
+            None,
+        );
+        app
+    }
+
+    fn line_with<'a>(text: &'a str, needle: &str) -> &'a str {
+        text.lines()
+            .find(|l| l.contains(needle))
+            .unwrap_or_else(|| panic!("{needle:?} missing from:\n{text}"))
+    }
+
+    #[test]
+    fn focus_is_marked_left_of_the_atom_or_noted_at_the_edge() {
+        let spec = serde_json::json!({"type": "box", "children": [
+            {"type": "toggle", "id": "a", "label": "Alpha"},
+            {"type": "box", "border": true, "children": [
+                {"type": "toggle", "id": "b", "label": "Beta"},
+                {"type": "button", "id": "ok", "label": "OK"},
+                {"type": "button", "id": "no", "label": "No"}
+            ]}
+        ]});
+        let mut app = spec_app(spec);
+        let text = render(&mut app, 30, None).unwrap();
+        assert!(!text.contains('▸'), "{text}");
+        assert!(line_with(&text, "Alpha").ends_with("  ← focused"), "{text}");
+
+        app.focus = app.order.iter().position(|id| id == "b").unwrap();
+        let text = render(&mut app, 30, None).unwrap();
+        assert!(line_with(&text, "Beta").starts_with("▸[ ] Beta"), "{text}");
+        assert!(!text.contains("focused"), "{text}");
+
+        app.focus = app.order.iter().position(|id| id == "no").unwrap();
+        let text = render(&mut app, 30, None).unwrap();
+        assert!(
+            line_with(&text, "OK").starts_with("│[ OK ] ▸[ No ]"),
+            "{text}"
+        );
+        assert_eq!(text.matches('▸').count(), 1, "{text}");
+    }
+
+    #[test]
+    fn progress_bars_show_their_unfilled_track() {
+        let bar = |value: f64| {
+            let spec = serde_json::json!({"type": "progress", "label": "Load", "value": value});
+            render(&mut spec_app(spec), 30, None).unwrap()
+        };
+        assert_eq!(bar(0.0), "░░░░░░░░░░ Load 0% ░░░░░░░░░░░");
+        assert_eq!(bar(0.4), "███████████Load 40% ░░░░░░░░░░");
+        assert_eq!(bar(1.0), "██████████Load 100% ██████████");
+    }
+
+    #[test]
+    fn meaningful_tones_are_noted_beside_their_row() {
+        let spec = serde_json::json!({"type": "box", "children": [
+            {"type": "text", "text": "Plain", "tone": "accent"},
+            {"type": "text", "text": "Broken", "tone": "error"},
+            {"type": "progress", "value": 0.5, "tone": "warning"},
+            {"type": "button", "id": "go", "label": "Go", "tone": "success"},
+            {"type": "button", "id": "rm", "label": "Remove", "tone": "error"}
+        ]});
+        let text = render(&mut spec_app(spec), 30, None).unwrap();
+        assert_eq!(line_with(&text, "Plain"), "Plain");
+        assert_eq!(
+            line_with(&text, "Broken"),
+            format!("{:30}  ← error", "Broken")
+        );
+        assert!(line_with(&text, "50%").ends_with("  ← warning"), "{text}");
+        assert!(
+            line_with(&text, "Remove").ends_with("  ← Go: focused, success; Remove: error"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn placeholders_are_quoted_and_typed_text_is_not() {
+        let spec = serde_json::json!({"type": "box", "children": [
+            {"type": "input", "id": "a", "label": "Empty", "placeholder": "a hint"},
+            {"type": "input", "id": "b", "label": "Typed", "placeholder": "a hint", "value": "typed"}
+        ]});
+        let text = render(&mut spec_app(spec), 30, None).unwrap();
+        assert!(text.contains("│‹a hint›"), "{text}");
+        assert!(text.contains("│typed "), "{text}");
+        assert_eq!(text.matches('‹').count(), 1, "{text}");
+    }
+
+    #[test]
+    fn a_graph_notes_its_current_node() {
+        let text = example("graph.json", None, 100, None);
+        assert!(
+            line_with(&text, "│ Display │").ends_with("  ← Display: current"),
+            "{text}"
+        );
+        assert_eq!(text.matches("current").count(), 1, "{text}");
+    }
+
+    #[test]
+    fn confirm_is_noted_disabled_until_its_text_is_typed() {
+        let read = std::fs::read_to_string(format!(
+            "{}/../../examples/confirm.json",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .unwrap();
+        let mut app = spec_app(serde_json::from_str(&read).unwrap());
+        let text = render(&mut app, 60, None).unwrap();
+        assert!(line_with(&text, "lost.").ends_with("  ← error"), "{text}");
+        let row = line_with(&text, "[ Delete ]");
+        assert!(row.starts_with("▸[ Cancel ]"), "{text}");
+        assert!(row.ends_with("  ← Delete: error, disabled"), "{text}");
+
+        if let Some(crate::app::Field::Text { value, .. }) =
+            app.fields.get_mut(&crate::app::part("delete", "typing"))
+        {
+            *value = "feat/old-login".into();
+        }
+        let text = render(&mut app, 60, None).unwrap();
+        assert!(
+            line_with(&text, "[ Delete ]").ends_with("  ← Delete: error"),
+            "{text}"
+        );
     }
 
     #[test]

@@ -109,6 +109,18 @@ built before this existed.
 `volvelle show spec.json --text --diagnostics` prints the same object to
 stderr, at the size given by `--width` and `--height`.
 
+`--text` draws with the viewer's own code and spells out what only colour
+shows, without moving anything the viewer draws:
+
+| Mark | Meaning |
+| --- | --- |
+| `▸` in the cell left of an atom or button | It has focus. At the left edge, `focused` is noted instead. |
+| `░` | The unfilled part of a `progress` bar. |
+| `‹hint›` | An empty `input` showing its placeholder. Typed text is shown bare. |
+| `  ← Name: error, disabled` after the row's right edge | Notes on atoms in that row: the `success`, `warning` or `error` tone, a `disabled` button, a graph's `current` node, named by label where the atom has one. |
+
+The `accent` and `muted` tones only change emphasis and are not marked.
+
 ## Atoms
 
 | Atom | Holds | `bind` reads |

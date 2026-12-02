@@ -37,14 +37,12 @@ Patterns should be crystallised from evidence, not guessed.
   draw, with the pane size, the rows hidden below the fold and each atom
   that was clipped, by spec path. `show --text --diagnostics` prints the
   same.
+- Marks in text output: `show --text` marks focus, progress tracks,
+  placeholders, meaningful tones, disabled buttons and a graph's current node.
 
 ### Next
 
-1. **Marks in text output.** `volvelle show --text` loses what colour
-   carries today. The text output needs marks for focus, tone and the empty
-   part of a progress bar.
-
-2. **Code and diffs.** Agents mostly talk about code. The agent gives the
+1. **Code and diffs.** Agents mostly talk about code. The agent gives the
    text and the viewer owns highlighting, gutters and layout. A `code` atom
    comes first (`syntect` with an ANSI theme, line numbers, highlighted
    lines, and the same highlighting for fences in `markdown`), then a `diff`
@@ -53,29 +51,29 @@ Patterns should be crystallised from evidence, not guessed.
    lines, answered as typed decisions. It is for small proposals in the flow
    of work, and Hunk stays the tool for full branch reviews.
 
-3. **Typed templates.** A saved view with binds is nearly a user-defined
+2. **Typed templates.** A saved view with binds is nearly a user-defined
    pattern. Derive the JSON Schema of the `data` a template needs from its
    binds, return it from `library`, and validate against it at render, so an
    agent can fill a template without reading its spec.
 
-4. **Saved sessions.** The data document is saved and loaded by name
+3. **Saved sessions.** The data document is saved and loaded by name
    alongside views, so a session (its views plus its state) can be put down
    and resumed later. This suits anything long-running, such as a deploy
    checklist, a review in progress or a tabletop game.
 
-5. **Looping views.** The session type ends after one answer, so a menu or
+4. **Looping views.** The session type ends after one answer, so a menu or
    board has to be rendered again each turn. Add a recursive type where a
    view stays live and answers repeatedly, with `update` between answers.
 
-6. **Log stats, second pass.** Decide what counts as a repeated shape (seen
+5. **Log stats, second pass.** Decide what counts as a repeated shape (seen
    in two or more sessions, not two renders of one view) and how fine the
    shape is, once there is more real use in the log.
 
-7. **Live session-type view.** Draw the monitor's own state machine with the
+6. **Live session-type view.** Draw the monitor's own state machine with the
    current state lit, through `state-machine@1` and `update`.
    `examples/session-types.json` already draws it statically.
 
-8. **Rex sidebar status.** Report "blocked while a view awaits an answer" in
+7. **Rex sidebar status.** Report "blocked while a view awaits an answer" in
    Rex as herdr does, if Rex gains a place to show it.
 
 ### Held back
