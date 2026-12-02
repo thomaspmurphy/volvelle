@@ -53,9 +53,16 @@ impl Host {
         match self {
             Host::Rex { session, block } => {
                 let focus = format!("--focus={focus}");
-                let out = Command::new("rex")
+                let out = Command::new(rex_bin())
                     .args(["split", "-s", session, "-b", block, "--split=right"])
-                    .args([&focus, "--label", "volvelle", "--json", "--"])
+                    .args([
+                        &focus,
+                        "--label",
+                        "volvelle",
+                        "--shell=none",
+                        "--json",
+                        "--",
+                    ])
                     .args(argv)
                     .output()
                     .context("running rex split")?;
@@ -99,12 +106,19 @@ impl Host {
 
     pub fn close(&self, pane: &str) {
         let _ = match self {
-            Host::Rex { session, .. } => Command::new("rex")
+            Host::Rex { session, .. } => Command::new(rex_bin())
                 .args(["block", "close", "-s", session, pane])
                 .output(),
             Host::Herdr { .. } => Command::new("herdr").args(["pane", "close", pane]).output(),
         };
     }
+}
+
+/// `rex` from the directory Rex exports, else PATH.
+fn rex_bin() -> String {
+    std::env::var("REX_BIN_DIR")
+        .map(|dir| format!("{dir}/rex"))
+        .unwrap_or_else(|_| "rex".into())
 }
 
 fn shell_quote(s: &str) -> String {

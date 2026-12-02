@@ -164,7 +164,10 @@ impl Zoom {
                 for flag in rx {
                     let mut cmd = match &rex {
                         Some((session, _)) => {
-                            let mut cmd = Command::new("rex");
+                            let rex = std::env::var("REX_BIN_DIR")
+                                .map(|dir| format!("{dir}/rex"))
+                                .unwrap_or_else(|_| "rex".into());
+                            let mut cmd = Command::new(rex);
                             cmd.args(["zoom", "-s", session, &pane]);
                             // `rex zoom` toggles when given neither flag.
                             cmd.args((flag != "--toggle").then_some(flag));
