@@ -5,8 +5,8 @@
 <h1 align="center">volvelle</h1>
 
 A combinatorial terminal UI for agents. An agent composes an interface from a
-fixed catalog of atoms; a ratatui viewer renders it in a herdr pane beside the
-agent and returns the human's answer as typed JSON.
+fixed catalog of atoms; a ratatui viewer renders it in a herdr pane or Rex block
+beside the agent and returns the human's answer as typed JSON.
 
 A volvelle is a paper wheel of rotating discs, used from Llull to Kircher to
 generate new combinations from fixed tables. Volvelle does the same with
@@ -39,7 +39,8 @@ Phase 1 of the architecture: one agent, one view.
   serves specs over a Unix socket; `volvelle show spec.json` renders one
   file (with `--data` for its binds) and prints the answer; `volvelle schema` prints the catalog schema.
 - `volvelle-mcp`: stdio MCP server with `render`, `update`, `wait_event`,
-  `close`, `library` and `save`. It splits a herdr pane for the viewer on first render.
+  `close`, `library` and `save`. It splits a herdr pane, or a Rex block when
+  `REX_SESSION` and `REX_BLOCK` are set, for the viewer on first render.
 
 Not yet built: replay from the event log, the shared-state server,
 leases and CRDT regions (phases 2 to 4). See `docs/ROADMAP.md`, and
@@ -362,7 +363,7 @@ out again. Ctrl-C closes the viewer.
 
 | Variable | Effect |
 | --- | --- |
-| `VOLVELLE_SOCKET` | Socket path. Defaults to one per herdr pane in `$TMPDIR`. |
+| `VOLVELLE_SOCKET` | Socket path. Defaults to one per herdr pane or Rex block in `$TMPDIR`. |
 | `VOLVELLE_BIN` | Viewer binary to launch. |
 | `VOLVELLE_FOCUS=1` | Focus the viewer pane when it opens. Off by default. |
 | `VOLVELLE_USER_LIBRARY` | Directory of the user's saved views. Defaults to `$XDG_DATA_HOME/volvelle/library`, else `~/.local/share/volvelle/library`. |
