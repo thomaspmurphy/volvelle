@@ -1,5 +1,6 @@
-//! Connection to the viewer, which runs in its own herdr pane. Herdr only
-//! places the pane; all UI data moves over volvelle's own socket.
+//! Connection to the viewer, which runs in its own herdr pane or Rex block.
+//! The multiplexer only places the pane; all UI data moves over volvelle's
+//! own socket.
 
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};
@@ -19,7 +20,12 @@ pub struct Viewer {
     project: Option<PathBuf>,
     conn: Option<Conn>,
     /// The pane we split for the viewer, if we made one.
-    pane: Option<String>,
+    pane: Option<Pane>,
+}
+
+pub enum Pane {
+    Herdr(String),
+    Rex { session: String, block: String },
 }
 
 struct Conn {
@@ -43,6 +49,7 @@ impl Viewer {
             .unwrap_or_else(|| {
                 let tag = std::env::var("HERDR_PANE_ID")
                     .map(|p| p.replace(|c: char| !c.is_ascii_alphanumeric(), "-"))
+                    .or_else(|_| std::env::var("REX_BLOCK").map(|b| rex_tag(&b)))
                     .unwrap_or_else(|_| std::process::id().to_string());
                 std::env::temp_dir().join(format!("volvelle-{tag}.sock"))
             });
@@ -190,9 +197,12 @@ impl Viewer {
             // Give the viewer a moment to restore the terminal and release
             // its herdr status, then make sure the pane is gone.
             thread::sleep(Duration::from_millis(300));
-            let _ = Command::new("herdr")
-                .args(["pane", "close", &pane])
-                .output();
+            let _ = match &pane {
+                Pane::Herdr(pane) => Command::new("herdr").args(["pane", "close", pane]).output(),
+                Pane::Rex { session, block } => Command::new(rex_bin())
+                    .args(["block", "close", "-s", session, block])
+                    .output(),
+            };
         }
     }
 
@@ -223,21 +233,69 @@ impl Viewer {
     }
 
     fn spawn(&mut self) -> anyhow::Result<()> {
+        let focus = std::env::var("VOLVELLE_FOCUS").is_ok_and(|v| v == "1");
         let inside = std::env::var("HERDR_ENV").is_ok_and(|v| v == "1");
-        let (true, Ok(origin)) = (inside, std::env::var("HERDR_PANE_ID")) else {
-            bail!(
-                "not inside herdr, so volvelle cannot open a pane. Ask the user to run `{} view --socket {}` in another terminal, then retry",
-                viewer_bin(),
-                self.socket.display()
-            );
+        if let (true, Ok(origin)) = (inside, std::env::var("HERDR_PANE_ID")) {
+            return self.spawn_herdr(&origin, focus);
+        }
+        if let (Ok(session), Ok(block)) = (std::env::var("REX_SESSION"), std::env::var("REX_BLOCK"))
+        {
+            return self.spawn_rex(&session, &block, focus);
+        }
+        bail!(
+            "not inside herdr or Rex, so volvelle cannot open a pane. Ask the user to run `{} view --socket {}` in another terminal, then retry",
+            viewer_bin(),
+            self.socket.display()
+        );
+    }
+
+    fn view_args(&self) -> Vec<String> {
+        let mut args = vec![
+            viewer_bin(),
+            "view".into(),
+            "--socket".into(),
+            self.socket.to_string_lossy().into_owned(),
+        ];
+        if let Some(project) = &self.project {
+            args.push("--project".into());
+            args.push(project.to_string_lossy().into_owned());
+        }
+        args
+    }
+
+    fn spawn_rex(&mut self, session: &str, origin: &str, focus: bool) -> anyhow::Result<()> {
+        let out = Command::new(rex_bin())
+            .args([
+                "split",
+                "-s",
+                session,
+                "-b",
+                origin,
+                "--split=right",
+                "--label",
+                "volvelle",
+            ])
+            .arg(format!("--focus={focus}"))
+            .args(["--shell=none", "--json", "--"])
+            .args(self.view_args())
+            .output()
+            .context("running rex split")?;
+        let reply: serde_json::Value = serde_json::from_slice(&out.stdout)
+            .with_context(|| format!("rex split: {}", String::from_utf8_lossy(&out.stderr)))?;
+        let Some(block) = reply["block_ids"][0].as_str() else {
+            bail!("rex split returned no block: {reply}");
         };
-        let focus = if std::env::var("VOLVELLE_FOCUS").is_ok_and(|v| v == "1") {
-            "--focus"
-        } else {
-            "--no-focus"
-        };
+        self.pane = Some(Pane::Rex {
+            session: session.to_string(),
+            block: block.to_string(),
+        });
+        Ok(())
+    }
+
+    fn spawn_herdr(&mut self, origin: &str, focus: bool) -> anyhow::Result<()> {
+        let focus = if focus { "--focus" } else { "--no-focus" };
         let out = Command::new("herdr")
-            .args(["pane", "split", &origin, "--direction", "right", focus])
+            .args(["pane", "split", origin, "--direction", "right", focus])
             .output()
             .context("running herdr pane split")?;
         let reply: serde_json::Value = serde_json::from_slice(&out.stdout).with_context(|| {
@@ -246,17 +304,8 @@ impl Viewer {
         let Some(pane) = reply["result"]["pane"]["pane_id"].as_str() else {
             bail!("herdr pane split returned no pane: {reply}");
         };
-        let mut cmd = format!(
-            "exec {} view --socket {}",
-            shell_quote(&viewer_bin()),
-            shell_quote(&self.socket.to_string_lossy())
-        );
-        if let Some(project) = &self.project {
-            cmd.push_str(&format!(
-                " --project {}",
-                shell_quote(&project.to_string_lossy())
-            ));
-        }
+        let quoted: Vec<String> = self.view_args().iter().map(|a| shell_quote(a)).collect();
+        let cmd = format!("exec {}", quoted.join(" "));
         let status = Command::new("herdr")
             .args(["pane", "run", pane, &cmd])
             .status()?;
@@ -266,7 +315,7 @@ impl Viewer {
         let _ = Command::new("herdr")
             .args(["pane", "rename", pane, "volvelle"])
             .output();
-        self.pane = Some(pane.to_string());
+        self.pane = Some(Pane::Herdr(pane.to_string()));
         Ok(())
     }
 }
@@ -327,6 +376,23 @@ fn viewer_bin() -> String {
         .unwrap_or_else(|| "volvelle".into())
 }
 
+/// `rex` from the directory Rex exports, else PATH.
+fn rex_bin() -> String {
+    std::env::var("REX_BIN_DIR")
+        .map(|dir| format!("{dir}/rex"))
+        .unwrap_or_else(|_| "rex".into())
+}
+
+/// A Rex block id (`block:<uuid>`) is too long for a socket name under macOS's
+/// temp dir, so keep its last, most distinct characters.
+fn rex_tag(block: &str) -> String {
+    let id: String = block
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect();
+    format!("rex-{}", &id[id.len().saturating_sub(12)..])
+}
+
 fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
@@ -334,6 +400,15 @@ fn shell_quote(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rex_block_tags_keep_the_socket_path_short() {
+        assert_eq!(
+            rex_tag("block:01a20ddc-7c36-7501-acd3-d184190aca50"),
+            "rex-d184190aca50"
+        );
+        assert_eq!(rex_tag("b1"), "rex-b1");
+    }
 
     #[test]
     fn long_socket_paths_are_refused_before_spawning() {
