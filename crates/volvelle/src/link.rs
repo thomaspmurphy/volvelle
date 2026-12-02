@@ -135,15 +135,15 @@ impl Herdr {
     }
 }
 
-/// Zooms the viewer's herdr pane to fill the screen, on Ctrl-F or when a view
-/// asks. A no-op outside herdr.
+/// Zooms the viewer's Rex or herdr pane to fill the screen, on Ctrl-F or when
+/// a view asks. A no-op outside both.
 #[derive(Default)]
 pub struct Zoom {
     pane: Option<String>,
     /// The view whose render asked for zoom. Another view replacing it, or
     /// the viewer exiting, zooms back out.
     requested: Option<String>,
-    /// Runs herdr calls one at a time, so an off never overtakes an on.
+    /// Runs host calls one at a time, so an off never overtakes an on.
     worker: Option<(Sender<&'static str>, thread::JoinHandle<()>)>,
     #[cfg(test)]
     sent: Vec<&'static str>,
@@ -151,14 +151,32 @@ pub struct Zoom {
 
 impl Zoom {
     pub fn from_env() -> Self {
-        let inside = std::env::var("HERDR_ENV").is_ok_and(|v| v == "1");
-        let pane = std::env::var("HERDR_PANE_ID").ok().filter(|_| inside);
+        let var = |k| std::env::var(k).ok().filter(|v: &String| !v.is_empty());
+        let rex = var("REX_SESSION").zip(var("REX_BLOCK"));
+        let inside = var("HERDR_ENV").is_some_and(|v| v == "1");
+        let pane = match &rex {
+            Some((_, block)) => Some(block.clone()),
+            None => var("HERDR_PANE_ID").filter(|_| inside),
+        };
         let worker = pane.clone().map(|pane| {
             let (tx, rx) = std::sync::mpsc::channel::<&'static str>();
             let handle = thread::spawn(move || {
                 for flag in rx {
-                    let _ = Command::new("herdr")
-                        .args(["pane", "zoom", &pane, flag])
+                    let mut cmd = match &rex {
+                        Some((session, _)) => {
+                            let mut cmd = Command::new("rex");
+                            cmd.args(["zoom", "-s", session, &pane]);
+                            // `rex zoom` toggles when given neither flag.
+                            cmd.args((flag != "--toggle").then_some(flag));
+                            cmd
+                        }
+                        None => {
+                            let mut cmd = Command::new("herdr");
+                            cmd.args(["pane", "zoom", &pane, flag]);
+                            cmd
+                        }
+                    };
+                    let _ = cmd
                         .stdin(Stdio::null())
                         .stdout(Stdio::null())
                         .stderr(Stdio::null())
@@ -207,7 +225,7 @@ impl Zoom {
     }
 
     /// Zooms out as the viewer exits, waiting so the process does not end
-    /// before herdr hears it.
+    /// before the host hears it.
     pub fn finish(mut self) {
         self.release();
         if let Some((tx, handle)) = self.worker.take() {

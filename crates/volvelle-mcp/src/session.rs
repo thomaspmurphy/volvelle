@@ -155,7 +155,7 @@ impl Monitor {
             }
             // Saving is the human keeping a view, not answering it, and an
             // update's acknowledgement answers nothing either.
-            Event::Saved { .. } | Event::Updated { .. } => return None,
+            Event::Saved { .. } | Event::Updated { .. } | Event::Rendered { .. } => return None,
         };
         if answered != view || self.views.get(view) != Some(&State::Awaiting) {
             return None;
@@ -275,6 +275,7 @@ mod tests {
         let updated = Event::Updated {
             view: "a".into(),
             kept: vec!["/name".into()],
+            layout: None,
         };
         assert!(
             m.accept("a", &updated).is_none(),

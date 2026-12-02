@@ -14,8 +14,8 @@ use ratatui::widgets::{
     StatefulWidget, Table, Widget, Wrap,
 };
 use volvelle_schema::{
-    Align, ButtonNode, ChooseWithPreview, ConfirmDestructive, Direction, InputNode, Node, Pattern,
-    Tone,
+    Align, ButtonNode, ChooseWithPreview, Clip, ConfirmDestructive, Direction, InputNode, Node,
+    Pattern, Size, Tone,
 };
 
 use crate::app::{self, App, Field, Notice, Prompt};
@@ -49,6 +49,10 @@ pub fn tone(t: Tone) -> Style {
     Style::new().fg(color)
 }
 
+/// Cells between a table's columns.
+const TABLE_GAP: u16 = 2;
+/// Width of the `› ` marker beside a selectable row.
+const MARKER: u16 = 2;
 /// Shrink-first nodes never go below this height.
 const MIN_FLEX: u16 = 3;
 /// A multiline input grows with its text between these many rows.
@@ -69,6 +73,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
 
 fn draw_body(frame: &mut Frame, app: &mut App, body: Rect, status: Rect) {
     let Some(spec) = &app.spec else {
+        app.layout = None;
         let [_, mid, _] = Layout::vertical([
             Constraint::Fill(1),
             Constraint::Length(1),
@@ -119,6 +124,21 @@ fn draw_body(frame: &mut Frame, app: &mut App, body: Rect, status: Rect) {
         frame.set_cursor_position((body.x + p.x, body.y + p.y - offset));
     }
     app.scroll.offset = offset;
+    let mut clipped = canvas.clipped;
+    let more = clipped
+        .len()
+        .saturating_sub(volvelle_schema::Layout::MAX_CLIPPED);
+    clipped.truncate(volvelle_schema::Layout::MAX_CLIPPED);
+    app.layout = Some(volvelle_schema::Layout {
+        pane: Size {
+            width: body.width,
+            height: body.height,
+        },
+        content_height: total,
+        hidden_rows: total.saturating_sub(body.height),
+        clipped,
+        clipped_more: more as u16,
+    });
     for (id, t) in canvas.tops {
         match app.fields.get_mut(&id) {
             Some(Field::Text { top, .. }) => *top = t,
@@ -145,6 +165,13 @@ fn draw_body(frame: &mut Frame, app: &mut App, body: Rect, status: Rect) {
     .areas(status);
     frame.render_widget(status_line(app), hint);
     frame.render_widget(Span::styled(more, palette::muted()), right);
+}
+
+/// Rows the current spec takes at `width` when nothing has to shrink or scroll.
+pub fn natural_height(app: &App, width: u16) -> u16 {
+    app.spec
+        .as_ref()
+        .map_or(0, |spec| height(spec, width, app, u16::MAX))
 }
 
 /// The prompt up to its text cursor.
@@ -419,12 +446,13 @@ fn text_lines(text: &str) -> Vec<Line<'static>> {
         .collect()
 }
 
+/// Rows `lines` take when drawn as a wrapped paragraph. Counted by the
+/// wrapper `Paragraph` renders with, so the reserved height is the drawn one.
 fn wrapped(lines: &[Line], width: u16) -> u16 {
-    let width = width.max(1) as usize;
-    lines
-        .iter()
-        .map(|l| l.width().max(1).div_ceil(width) as u16)
-        .sum()
+    let rows = Paragraph::new(lines.to_vec())
+        .wrap(Wrap { trim: false })
+        .line_count(width.max(1));
+    rows.min(u16::MAX as usize) as u16
 }
 
 fn row_widths(width: u16, n: usize) -> Vec<u16> {
@@ -469,6 +497,10 @@ struct Canvas {
     tops: Vec<(String, usize)>,
     /// Pan of each selectable graph, written back to the app.
     pans: Vec<(String, (u16, u16))>,
+    /// Child indices from the root to the node being drawn.
+    path: Vec<usize>,
+    /// What did not fit its area, for the layout diagnostics.
+    clipped: Vec<Clip>,
 }
 
 impl Canvas {
@@ -480,6 +512,34 @@ impl Canvas {
             cursor: None,
             tops: Vec::new(),
             pans: Vec::new(),
+            path: Vec::new(),
+            clipped: Vec::new(),
+        }
+    }
+
+    /// Records that the node being drawn did not fit.
+    fn clip(&mut self, reason: String) {
+        let path = if self.path.is_empty() {
+            "/".to_string()
+        } else {
+            self.path.iter().map(|i| format!("/children/{i}")).collect()
+        };
+        let clip = Clip { path, reason };
+        if !self.clipped.contains(&clip) {
+            self.clipped.push(clip);
+        }
+    }
+
+    /// Records list rows wider than the `avail` cells they are drawn in.
+    fn clip_rows(&mut self, kind: &str, items: &[ListItem], avail: u16) {
+        let wide = items.iter().filter(|i| i.width() > avail as usize).count();
+        if let Some(widest) = items.iter().map(ListItem::width).max()
+            && wide > 0
+        {
+            self.clip(format!(
+                "{kind}: {wide} of {} rows cut at {avail} cells, the widest needs {widest}",
+                items.len()
+            ));
         }
     }
 
@@ -501,13 +561,90 @@ impl Canvas {
     }
 }
 
+fn kind(n: &Node) -> &'static str {
+    match n {
+        Node::Box(_) => "box",
+        Node::Text(_) => "text",
+        Node::Markdown(_) => "markdown",
+        Node::Table(_) => "table",
+        Node::List(_) => "list",
+        Node::Tree(_) => "tree",
+        Node::Graph(_) => "graph",
+        Node::Input(_) => "input",
+        Node::Select(_) => "select",
+        Node::Toggle(_) => "toggle",
+        Node::Button(_) => "button",
+        Node::Progress(_) => "progress",
+        Node::Divider(_) => "divider",
+        Node::Pattern(Pattern::ConfirmDestructive(_)) => "confirm-destructive",
+        Node::Pattern(Pattern::ChooseWithPreview(_)) => "choose-with-preview",
+        Node::Pattern(Pattern::StateMachine(_)) => "state-machine",
+    }
+}
+
+/// Records a leaf given fewer rows than it needs. Boxes are left to their
+/// children, and graphs report both axes in [`graph_view`].
+fn clip_height(f: &mut Canvas, area: Rect, n: &Node, app: &App) {
+    if matches!(
+        n,
+        Node::Box(_) | Node::Graph(_) | Node::Pattern(Pattern::StateMachine(_))
+    ) {
+        return;
+    }
+    let want = height(n, area.width, app, u16::MAX);
+    if area.height >= want {
+        return;
+    }
+    let inside = flexible(n)
+        || matches!(
+            n,
+            Node::Input(_) | Node::Pattern(Pattern::ChooseWithPreview(_))
+        );
+    f.clip(if inside {
+        format!(
+            "{}: shrunk to {} of {want} rows, scrolls inside",
+            kind(n),
+            area.height
+        )
+    } else {
+        format!("{}: cut to {} of {want} rows", kind(n), area.height)
+    });
+}
+
+/// Records wrapped text that takes more rows than its area, by drawing it
+/// into a taller probe.
+fn clip_wrap(f: &mut Canvas, area: Rect, name: &str, p: &Paragraph, lines: &[Line]) {
+    const PROBE: u16 = 8;
+    if lines.iter().all(|l| l.width() <= area.width as usize) {
+        return;
+    }
+    let probe = Rect::new(0, 0, area.width, area.height.saturating_add(PROBE));
+    let mut buf = Buffer::empty(probe);
+    p.render(probe, &mut buf);
+    let used = (area.height..probe.height)
+        .rev()
+        .find(|&y| (0..probe.width).any(|x| buf[(x, y)].symbol() != " "))
+        .map_or(0, |y| y + 1 - area.height);
+    if used > 0 {
+        let least = if used == PROBE { "at least " } else { "" };
+        let rows = if used == 1 { "row" } else { "rows" };
+        f.clip(format!(
+            "{name}: {least}{used} wrapped {rows} cut at the end"
+        ));
+    }
+}
+
 fn node(f: &mut Canvas, area: Rect, n: &Node, app: &App) {
     if area.width == 0 || area.height == 0 {
+        if height(n, area.width.max(1), app, u16::MAX) > 0 {
+            f.clip(format!("{}: not drawn, no room left", kind(n)));
+        }
         return;
     }
     if n.id().is_some_and(|id| app.is_focused(id)) {
         f.focus = Some(area);
     }
+    clip_height(f, area, n, app);
     match n {
         Node::Box(b) => {
             let inner = if bordered(b) {
@@ -529,8 +666,10 @@ fn node(f: &mut Canvas, area: Rect, n: &Node, app: &App) {
                     let rects = Layout::horizontal(vec![Constraint::Fill(1); b.children.len()])
                         .spacing(1)
                         .split(inner);
-                    for (c, r) in b.children.iter().zip(rects.iter()) {
+                    for (i, (c, r)) in b.children.iter().zip(rects.iter()).enumerate() {
+                        f.path.push(i);
                         node(f, *r, c, app);
+                        f.path.pop();
                     }
                 }
             }
@@ -545,23 +684,26 @@ fn node(f: &mut Canvas, area: Rect, n: &Node, app: &App) {
             if t.bold {
                 style = style.add_modifier(Modifier::BOLD);
             }
-            let p = Paragraph::new(Text::from(text_lines(t.text())))
+            let lines = text_lines(t.text());
+            let p = Paragraph::new(Text::from(lines.clone()))
                 .style(style)
                 .alignment(align)
                 .wrap(Wrap { trim: false });
+            clip_wrap(f, area, "text", &p, &lines);
             f.render_widget(p, area);
         }
         Node::Markdown(m) => {
-            f.render_widget(
-                Paragraph::new(markdown::lines(m.text())).wrap(Wrap { trim: false }),
-                area,
-            );
+            let lines = markdown::lines(m.text());
+            let p = Paragraph::new(lines.clone()).wrap(Wrap { trim: false });
+            clip_wrap(f, area, "markdown", &p, &lines);
+            f.render_widget(p, area);
         }
         Node::Table(t) => {
             let widths: Vec<Constraint> = match &t.widths {
                 Some(w) => w.iter().map(|&w| Constraint::Fill(w)).collect(),
                 None => vec![Constraint::Fill(1); t.headers.len()],
             };
+            clip_table(f, area, t, &widths);
             let header = Row::new(t.headers.iter().map(|h| Cell::from(h.clone())))
                 .style(Style::new().bold().fg(Color::Cyan));
             let rows = t
@@ -570,7 +712,7 @@ fn node(f: &mut Canvas, area: Rect, n: &Node, app: &App) {
                 .map(|r| Row::new(r.iter().map(|c| Cell::from(c.clone()))));
             let table = Table::new(rows, widths)
                 .header(header)
-                .column_spacing(2)
+                .column_spacing(TABLE_GAP)
                 .block(frame_block(t.title.as_deref(), false));
             f.render_widget(table, area);
         }
@@ -587,11 +729,16 @@ fn node(f: &mut Canvas, area: Rect, n: &Node, app: &App) {
                     ListItem::new(Line::from(spans))
                 })
                 .collect();
+            let field = l.id.as_ref().and_then(|id| app.fields.get(id));
+            let marker = if matches!(field, Some(Field::List { .. })) {
+                MARKER
+            } else {
+                0
+            };
+            f.clip_rows("list", &items, area.width.saturating_sub(2 + marker));
             let mut list = List::new(items).block(frame_block(l.title.as_deref(), focused));
             let mut state = ListState::default();
-            if let Some(Field::List { cursor, .. }) =
-                l.id.as_ref().and_then(|id| app.fields.get(id))
-            {
+            if let Some(Field::List { cursor, .. }) = field {
                 state.select(Some(*cursor));
                 let marker = if focused {
                     palette::accent().add_modifier(Modifier::REVERSED)
@@ -605,6 +752,9 @@ fn node(f: &mut Canvas, area: Rect, n: &Node, app: &App) {
         Node::Tree(t) => {
             let focused = t.id.as_deref().is_some_and(|id| app.is_focused(id));
             let (items, cursor) = tree::rows(t, app);
+            let chrome =
+                if t.title.is_some() { 2 } else { 0 } + if cursor.is_some() { MARKER } else { 0 };
+            f.clip_rows("tree", &items, area.width.saturating_sub(chrome));
             let mut list = List::new(items);
             if t.title.is_some() {
                 list = list.block(frame_block(t.title.as_deref(), focused));
@@ -656,6 +806,7 @@ fn node(f: &mut Canvas, area: Rect, n: &Node, app: &App) {
                     ListItem::new(Line::from(spans))
                 })
                 .collect();
+            f.clip_rows("select", &items, area.width.saturating_sub(2));
             let mut list = List::new(items).block(block);
             let mut state = ListState::default().with_selected(Some(*cursor));
             if focused {
@@ -671,14 +822,15 @@ fn node(f: &mut Canvas, area: Rect, n: &Node, app: &App) {
                 Style::new()
             };
             let mark = if on { "[x] " } else { "[ ] " };
-            f.render_widget(
-                Paragraph::new(Line::from(vec![
-                    Span::raw(mark),
-                    Span::raw(t.label.clone()),
-                ]))
-                .style(style),
-                area,
-            );
+            let line = Line::from(vec![Span::raw(mark), Span::raw(t.label.clone())]);
+            if line.width() > area.width as usize {
+                f.clip(format!(
+                    "toggle: label cut, needs {} cells, has {}",
+                    line.width(),
+                    area.width
+                ));
+            }
+            f.render_widget(Paragraph::new(line).style(style), area);
         }
         Node::Button(_) => buttons(f, area, &[n], app),
         Node::Progress(p) => {
@@ -723,6 +875,17 @@ fn graph_view(f: &mut Canvas, area: Rect, g: &volvelle_schema::GraphNode, app: &
         f.render_widget(b, area);
     }
     let p = layout::layout(g);
+    if p.width > inner.width as usize || p.height > inner.height as usize {
+        let rest = if g.id.is_some() {
+            "pans to follow the focus"
+        } else {
+            "the rest is cut"
+        };
+        f.clip(format!(
+            "graph: {}x{} cells in an area of {}x{}, {rest}",
+            p.width, p.height, inner.width, inner.height
+        ));
+    }
     let mut pan = (0, 0);
     if let (Some(id), Some(Field::Graph(state))) =
         (&g.id, g.id.as_ref().and_then(|id| app.fields.get(id)))
@@ -793,6 +956,11 @@ fn chooser(f: &mut Canvas, area: Rect, c: &ChooseWithPreview, app: &App) {
     } else {
         Style::new().add_modifier(Modifier::BOLD)
     };
+    f.clip_rows(
+        "choose-with-preview",
+        &items,
+        left.width.saturating_sub(2 + MARKER),
+    );
     let list = List::new(items)
         .block(frame_block(c.title.as_deref(), focused))
         .highlight_style(marker)
@@ -987,16 +1155,72 @@ fn column(f: &mut Canvas, area: Rect, children: &[Node], app: &App) {
     }
     let mut y = area.y;
     let bottom = area.y + area.height;
+    let mut index = 0;
     for (slot, h) in slots.iter().zip(heights) {
+        f.path.push(index);
+        let (first, len) = match slot {
+            Slot::One(c) => (*c, 1),
+            Slot::Buttons(run) => (run[0], run.len()),
+        };
+        index += len;
         if y >= bottom {
-            break;
+            if h > 0 {
+                f.clip(format!("{}: not drawn, no rows left", kind(first)));
+            }
+        } else {
+            let rect = Rect::new(area.x, y, area.width, h.min(bottom - y));
+            match slot {
+                Slot::One(c) => node(f, rect, c, app),
+                Slot::Buttons(run) => buttons(f, rect, run, app),
+            }
         }
-        let rect = Rect::new(area.x, y, area.width, h.min(bottom - y));
-        match slot {
-            Slot::One(c) => node(f, rect, c, app),
-            Slot::Buttons(run) => buttons(f, rect, run, app),
-        }
-        y += h;
+        f.path.pop();
+        y = y.saturating_add(h);
+    }
+}
+
+/// The cells ratatui's `Table` gives each column, and what its cells need.
+fn clip_table(f: &mut Canvas, area: Rect, t: &volvelle_schema::TableNode, widths: &[Constraint]) {
+    let inner = Rect::new(0, 0, area.width.saturating_sub(2), 1);
+    let cols = Layout::horizontal(widths.to_vec())
+        .spacing(TABLE_GAP)
+        .split(inner);
+    let need = |c: usize| {
+        let cells = t.rows().iter().filter_map(|r| r.get(c));
+        cells
+            .chain(t.headers.get(c))
+            .map(|s| Text::from(s.as_str()).width())
+            .max()
+            .unwrap_or(0)
+    };
+    let cut: Vec<String> = cols
+        .iter()
+        .enumerate()
+        .filter(|(c, r)| need(*c) > r.width as usize)
+        .map(|(c, r)| {
+            let name = t.headers.get(c).map_or("", String::as_str);
+            format!("{name:?} needs {}, has {}", need(c), r.width)
+        })
+        .collect();
+    if !cut.is_empty() {
+        let shown = cut.len().min(3);
+        let rest = match cut.len() - shown {
+            0 => String::new(),
+            n => format!(", and {n} more"),
+        };
+        f.clip(format!(
+            "table: {} of {} columns cut (cells): {}{rest}",
+            cut.len(),
+            cols.len(),
+            cut[..shown].join(", ")
+        ));
+    }
+    let extra = t.rows().iter().filter(|r| r.len() > cols.len()).count();
+    if extra > 0 {
+        f.clip(format!(
+            "table: {extra} rows have more cells than the {} columns, the extra cells are not drawn",
+            cols.len()
+        ));
     }
 }
 
@@ -1032,10 +1256,15 @@ fn buttons(f: &mut Canvas, area: Rect, run: &[&Node], app: &App) {
         };
         spans.push(span);
     }
-    f.render_widget(
-        Paragraph::new(Line::from(spans)),
-        Rect { height: 1, ..area },
-    );
+    let line = Line::from(spans);
+    if line.width() > area.width as usize {
+        f.clip(format!(
+            "button: row cut, needs {} cells, has {}",
+            line.width(),
+            area.width
+        ));
+    }
+    f.render_widget(Paragraph::new(line), Rect { height: 1, ..area });
 }
 
 #[cfg(test)]

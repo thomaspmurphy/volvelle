@@ -3,10 +3,12 @@ mod draw;
 mod graph;
 mod link;
 mod markdown;
+mod stats;
+mod text;
 mod tree;
 
 use std::cell::RefCell;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -49,9 +51,39 @@ enum Cmd {
         /// Offer Ctrl-S saves to this project's `.volvelle/library`.
         #[arg(long)]
         project: Option<PathBuf>,
+        /// Print the view once as plain text and exit. Needs no terminal.
+        #[arg(long)]
+        text: bool,
+        /// Columns of the text rendering.
+        #[arg(long, requires = "text", default_value_t = 80, value_parser = clap::value_parser!(u16).range(1..))]
+        width: u16,
+        /// Rows of the text rendering. Defaults to the whole view.
+        #[arg(long, requires = "text", value_parser = clap::value_parser!(u16).range(1..))]
+        height: Option<u16>,
+        /// Print the layout diagnostics that `render` returns to stderr, as JSON.
+        #[arg(long, requires = "text")]
+        diagnostics: bool,
     },
     /// Print the component catalog's JSON Schema.
     Schema,
+    /// Inspect the session logs that volvelle-mcp writes.
+    Log {
+        #[command(subcommand)]
+        command: LogCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum LogCmd {
+    /// Summarise the logs: record kinds, atoms, patterns, failures and repeated spec shapes.
+    Stats {
+        /// The log directory. Defaults to the one volvelle-mcp writes to.
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// Print the report as one JSON object.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 fn main() -> anyhow::Result<()> {
@@ -62,12 +94,39 @@ fn main() -> anyhow::Result<()> {
             view,
             data,
             project,
-        } => show(spec, view, data, viewer(project)),
+            text,
+            width,
+            height,
+            diagnostics,
+        } => {
+            if text {
+                let mut app = App::default();
+                load(&mut app, &spec, view, data.as_ref())?;
+                println!("{}", text::render(&mut app, width, height)?);
+                if diagnostics {
+                    eprintln!("{}", serde_json::to_string(&app.layout)?);
+                }
+                Ok(())
+            } else {
+                show(spec, view, data, viewer(project))
+            }
+        }
         Cmd::Schema => {
             println!(
                 "{}",
                 serde_json::to_string_pretty(&volvelle_schema::node_schema())?
             );
+            Ok(())
+        }
+        Cmd::Log {
+            command: LogCmd::Stats { dir, json },
+        } => {
+            let report = stats::Report::read(&dir.unwrap_or_else(stats::default_dir));
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report.json())?);
+            } else {
+                print!("{report}");
+            }
             Ok(())
         }
     }
@@ -77,7 +136,9 @@ fn main() -> anyhow::Result<()> {
 fn viewer(project: Option<PathBuf>) -> App {
     App {
         library: Library::from_env(project.as_deref()),
-        pane: std::env::var("HERDR_PANE_ID").ok(),
+        pane: std::env::var("REX_BLOCK")
+            .or_else(|_| std::env::var("HERDR_PANE_ID"))
+            .ok(),
         zoom: link::Zoom::from_env(),
         ..App::default()
     }
@@ -88,6 +149,8 @@ fn view(socket: PathBuf, mut app: App) -> anyhow::Result<()> {
     link::listen(&socket, tx).with_context(|| format!("binding {}", socket.display()))?;
     // Both callbacks deliver through the outbox.
     let out = RefCell::new(Outbox::default());
+    // Acknowledgements wait for the draw, so they can say how it came out.
+    let acks = RefCell::new(Vec::new());
     let mut herdr = Herdr::from_env();
     let mut terminal = ratatui::init();
     let result = run(
@@ -104,13 +167,26 @@ fn view(socket: PathBuf, mut app: App) -> anyhow::Result<()> {
                             spec,
                             data,
                             zoom,
+                            ack,
                         } => {
                             app.zoom.render(&view, zoom);
+                            if let Some(ack) = ack {
+                                let view = view.clone();
+                                acks.borrow_mut().push(Event::Rendered {
+                                    view,
+                                    ack,
+                                    layout: None,
+                                });
+                            }
                             app.render_with(view, spec, data);
                         }
                         Request::Update { view, patch } => {
                             let kept = app.update(&view, &patch);
-                            out.borrow_mut().send(Event::Updated { view, kept });
+                            acks.borrow_mut().push(Event::Updated {
+                                view,
+                                kept,
+                                layout: None,
+                            });
                         }
                         Request::Close => app.quit = true,
                     },
@@ -120,6 +196,17 @@ fn view(socket: PathBuf, mut app: App) -> anyhow::Result<()> {
             }
             herdr.report(app.awaiting_input(), &app.view);
             dirty
+        },
+        |app| {
+            for mut ev in acks.borrow_mut().drain(..) {
+                if let Event::Rendered { view, layout, .. } | Event::Updated { view, layout, .. } =
+                    &mut ev
+                    && *view == app.view
+                {
+                    *layout = app.layout.clone();
+                }
+                out.borrow_mut().send(ev);
+            }
         },
         |ev| {
             out.borrow_mut().send(ev);
@@ -134,22 +221,29 @@ fn view(socket: PathBuf, mut app: App) -> anyhow::Result<()> {
     result
 }
 
-fn show(path: PathBuf, view: String, data: Option<PathBuf>, mut app: App) -> anyhow::Result<()> {
-    let read = |path: &PathBuf| -> anyhow::Result<serde_json::Value> {
+/// Reads a spec file and its optional data document into `app`.
+fn load(app: &mut App, path: &Path, view: String, data: Option<&PathBuf>) -> anyhow::Result<()> {
+    let read = |path: &Path| -> anyhow::Result<serde_json::Value> {
         let raw =
             std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
         Ok(serde_json::from_str(&raw)?)
     };
-    let spec = volvelle_schema::parse_spec(read(&path)?).map_err(anyhow::Error::msg)?;
-    let data = data.as_ref().map(read).transpose()?;
+    let spec = volvelle_schema::parse_spec(read(path)?).map_err(anyhow::Error::msg)?;
+    let data = data.map(|p| read(p)).transpose()?;
     volvelle_schema::bind(&spec, data.as_ref()).map_err(anyhow::Error::msg)?;
     app.render_with(view, spec, data);
+    Ok(())
+}
+
+fn show(path: PathBuf, view: String, data: Option<PathBuf>, mut app: App) -> anyhow::Result<()> {
+    load(&mut app, &path, view, data.as_ref())?;
     let mut answer = None;
     let mut terminal = ratatui::init();
     let result = run(
         &mut terminal,
         &mut app,
         |_| false,
+        |_| {},
         |ev| {
             if matches!(ev, Event::Saved { .. }) {
                 return false;
@@ -166,11 +260,13 @@ fn show(path: PathBuf, view: String, data: Option<PathBuf>, mut app: App) -> any
 }
 
 /// The UI loop. `poll` drains outside messages and says whether to redraw;
-/// `emit` receives each answer and says whether to quit.
+/// `drawn` runs after each draw; `emit` receives each answer and says whether
+/// to quit.
 fn run(
     terminal: &mut DefaultTerminal,
     app: &mut App,
     mut poll: impl FnMut(&mut App) -> bool,
+    mut drawn: impl FnMut(&App),
     mut emit: impl FnMut(Event) -> bool,
 ) -> anyhow::Result<()> {
     let mut dirty = true;
@@ -179,6 +275,7 @@ fn run(
         dirty |= app.expire(Instant::now());
         if dirty {
             terminal.draw(|f| draw::draw(f, app))?;
+            drawn(app);
             dirty = false;
         }
         if !event::poll(Duration::from_millis(33))? {

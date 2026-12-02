@@ -10,6 +10,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Map, Value, json};
 
+use crate::host::Host;
+
 #[derive(Clone, Copy)]
 pub enum Kind {
     Start,
@@ -63,7 +65,7 @@ impl Log {
             .or_else(|| var("XDG_STATE_HOME").map(|s| s.join("volvelle/sessions")))
             .or_else(|| var("HOME").map(|h| h.join(".local/state/volvelle/sessions")))
             .unwrap_or_else(|| std::env::temp_dir().join("volvelle/sessions"));
-        Self::new(dir, std::env::var("HERDR_PANE_ID").ok())
+        Self::new(dir, Host::detect().map(|h| h.origin().to_string()))
     }
 
     pub fn new(dir: PathBuf, pane: Option<String>) -> Self {

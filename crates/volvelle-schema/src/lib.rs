@@ -893,13 +893,58 @@ pub enum Request {
         /// view replaces this one.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         zoom: bool,
+        /// Ask for an [`Event::Rendered`] carrying this number once the view
+        /// has been drawn.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ack: Option<u64>,
     },
     /// Apply a patch to the view's data and redraw what is bound to it,
     /// keeping focus, scroll and any bound field the user has edited. The
-    /// viewer acknowledges with [`Event::Updated`].
+    /// viewer acknowledges with [`Event::Updated`] once it has redrawn.
     Update { view: String, patch: Vec<Op> },
     /// Quit the viewer.
     Close,
+}
+
+/// What the viewer's draw of a view came to, so an agent can tell whether
+/// its spec fit the pane.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Layout {
+    /// The cells the view can use: the pane without the status line.
+    pub pane: Size,
+    /// Rows the view was laid out at.
+    pub content_height: u16,
+    /// Rows that do not fit in the pane and are reached by scrolling.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub hidden_rows: u16,
+    /// What did not fit its area, at most [`Layout::MAX_CLIPPED`] entries.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clipped: Vec<Clip>,
+    /// Entries left out of `clipped`.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub clipped_more: u16,
+}
+
+impl Layout {
+    pub const MAX_CLIPPED: usize = 8;
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Size {
+    pub width: u16,
+    pub height: u16,
+}
+
+/// One atom that did not fit, by its JSON Pointer in the spec (`/` for the
+/// root, as in a [`Violation`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Clip {
+    pub path: String,
+    pub reason: String,
+}
+
+fn is_zero(n: &u16) -> bool {
+    *n == 0
 }
 
 /// Messages from the viewer back to the client. Each user event names the
@@ -942,8 +987,21 @@ pub enum Event {
     },
     /// The viewer applied an update. `kept` lists the pointers of bound
     /// fields the update touched but the user had edited, so their values
-    /// stayed. Not an answer.
-    Updated { view: String, kept: Vec<String> },
+    /// stayed. `layout` describes the redraw. Not an answer.
+    Updated {
+        view: String,
+        kept: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        layout: Option<Layout>,
+    },
+    /// The viewer drew the render that asked with `ack`. `layout` is absent
+    /// if another view had replaced it by then. Not an answer.
+    Rendered {
+        view: String,
+        ack: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        layout: Option<Layout>,
+    },
     /// The viewer is shutting down.
     Closed,
 }
@@ -956,7 +1014,10 @@ impl Event {
             | Event::Select { values, .. }
             | Event::Answer { values, .. }
             | Event::Cancel { values, .. } => Some(values),
-            Event::Saved { .. } | Event::Updated { .. } | Event::Closed => None,
+            Event::Saved { .. }
+            | Event::Updated { .. }
+            | Event::Rendered { .. }
+            | Event::Closed => None,
         }
     }
 }

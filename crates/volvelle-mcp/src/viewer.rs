@@ -1,23 +1,25 @@
-//! Connection to the viewer, which runs in its own herdr pane. Herdr only
+//! Connection to the viewer, which runs in its own pane. The pane host only
 //! places the pane; all UI data moves over volvelle's own socket.
 
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
-use volvelle_schema::{Event, Request};
+use volvelle_schema::{Event, Layout, Request};
+
+use crate::host::Host;
 
 pub struct Viewer {
     socket: PathBuf,
     /// Passed to the viewer so Ctrl-S can save to the project library.
     project: Option<PathBuf>,
     conn: Option<Conn>,
+    host: Option<Host>,
     /// The pane we split for the viewer, if we made one.
     pane: Option<String>,
 }
@@ -38,15 +40,20 @@ pub enum Recv {
 
 impl Viewer {
     pub fn new(project: Option<PathBuf>) -> Self {
+        let host = Host::detect();
         let socket = std::env::var_os("VOLVELLE_SOCKET")
             .map(PathBuf::from)
             .unwrap_or_else(|| {
-                let tag = std::env::var("HERDR_PANE_ID")
-                    .map(|p| p.replace(|c: char| !c.is_ascii_alphanumeric(), "-"))
-                    .unwrap_or_else(|_| std::process::id().to_string());
+                let tag = host
+                    .as_ref()
+                    .map(Host::socket_tag)
+                    .unwrap_or_else(|| std::process::id().to_string());
                 std::env::temp_dir().join(format!("volvelle-{tag}.sock"))
             });
-        Self::at(socket, project)
+        Viewer {
+            host,
+            ..Self::at(socket, project)
+        }
     }
 
     pub fn at(socket: PathBuf, project: Option<PathBuf>) -> Self {
@@ -54,6 +61,7 @@ impl Viewer {
             socket,
             project,
             conn: None,
+            host: None,
             pane: None,
         }
     }
@@ -127,16 +135,52 @@ impl Viewer {
             .context("the viewer stopped listening")
     }
 
-    /// Waits for the viewer to acknowledge an update to `view`, holding every
-    /// other event, answers and saves included, for later calls in order.
-    /// Returns the pointers the user's edits kept, or `None` if the viewer
-    /// closed or did not answer by `deadline`.
-    pub fn updated(&mut self, view: &str, deadline: Instant) -> Option<Vec<String>> {
+    /// Waits for the viewer to acknowledge an update to `view`. Returns the
+    /// pointers the user's edits kept and the layout of the redraw, or `None`
+    /// if the viewer closed or did not answer by `deadline`.
+    pub fn updated(
+        &mut self,
+        view: &str,
+        deadline: Instant,
+    ) -> Option<(Vec<String>, Option<Layout>)> {
+        self.acked(deadline, |ev| match ev {
+            Event::Updated {
+                view: v,
+                kept,
+                layout,
+            } if v == view => Some((kept, layout)),
+            _ => None,
+        })
+    }
+
+    /// Waits for the viewer to say it drew the render sent with `ack`.
+    /// Returns the layout of that draw, or `None` if the viewer closed, did
+    /// not answer by `deadline`, or had moved on to another view.
+    pub fn rendered(&mut self, ack: u64, deadline: Instant) -> Option<Layout> {
+        self.acked(deadline, |ev| match ev {
+            Event::Rendered { ack: a, layout, .. } if a == ack => Some(layout),
+            _ => None,
+        })?
+    }
+
+    /// Waits for the acknowledgement `take` accepts, holding every other
+    /// event, answers and saves included, for later calls in order. An
+    /// acknowledgement it does not accept arrived after its call gave up,
+    /// and is dropped.
+    fn acked<T>(
+        &mut self,
+        deadline: Instant,
+        mut take: impl FnMut(Event) -> Option<T>,
+    ) -> Option<T> {
         let conn = self.conn.as_mut()?;
         loop {
             let wait = deadline.saturating_duration_since(Instant::now());
             match conn.events.recv_timeout(wait) {
-                Ok(Some(Event::Updated { view: v, kept })) if v == view => return Some(kept),
+                Ok(Some(ev @ (Event::Updated { .. } | Event::Rendered { .. }))) => {
+                    if let Some(found) = take(ev) {
+                        return Some(found);
+                    }
+                }
                 Ok(ev @ (Some(Event::Closed) | None)) => {
                     conn.held.push_back(ev);
                     return None;
@@ -190,9 +234,9 @@ impl Viewer {
             // Give the viewer a moment to restore the terminal and release
             // its herdr status, then make sure the pane is gone.
             thread::sleep(Duration::from_millis(300));
-            let _ = Command::new("herdr")
-                .args(["pane", "close", &pane])
-                .output();
+            if let Some(host) = &self.host {
+                host.close(&pane);
+            }
         }
     }
 
@@ -223,50 +267,25 @@ impl Viewer {
     }
 
     fn spawn(&mut self) -> anyhow::Result<()> {
-        let inside = std::env::var("HERDR_ENV").is_ok_and(|v| v == "1");
-        let (true, Ok(origin)) = (inside, std::env::var("HERDR_PANE_ID")) else {
+        let Some(host) = &self.host else {
             bail!(
-                "not inside herdr, so volvelle cannot open a pane. Ask the user to run `{} view --socket {}` in another terminal, then retry",
+                "not inside Rex or herdr, so volvelle cannot open a pane. Ask the user to run `{} view --socket {}` in another terminal, then retry",
                 viewer_bin(),
                 self.socket.display()
             );
         };
-        let focus = if std::env::var("VOLVELLE_FOCUS").is_ok_and(|v| v == "1") {
-            "--focus"
-        } else {
-            "--no-focus"
-        };
-        let out = Command::new("herdr")
-            .args(["pane", "split", &origin, "--direction", "right", focus])
-            .output()
-            .context("running herdr pane split")?;
-        let reply: serde_json::Value = serde_json::from_slice(&out.stdout).with_context(|| {
-            format!("herdr pane split: {}", String::from_utf8_lossy(&out.stderr))
-        })?;
-        let Some(pane) = reply["result"]["pane"]["pane_id"].as_str() else {
-            bail!("herdr pane split returned no pane: {reply}");
-        };
-        let mut cmd = format!(
-            "exec {} view --socket {}",
-            shell_quote(&viewer_bin()),
-            shell_quote(&self.socket.to_string_lossy())
-        );
+        let mut argv = vec![
+            viewer_bin(),
+            "view".into(),
+            "--socket".into(),
+            self.socket.to_string_lossy().into_owned(),
+        ];
         if let Some(project) = &self.project {
-            cmd.push_str(&format!(
-                " --project {}",
-                shell_quote(&project.to_string_lossy())
-            ));
+            argv.push("--project".into());
+            argv.push(project.to_string_lossy().into_owned());
         }
-        let status = Command::new("herdr")
-            .args(["pane", "run", pane, &cmd])
-            .status()?;
-        if !status.success() {
-            bail!("herdr pane run failed in pane {pane}");
-        }
-        let _ = Command::new("herdr")
-            .args(["pane", "rename", pane, "volvelle"])
-            .output();
-        self.pane = Some(pane.to_string());
+        let focus = std::env::var("VOLVELLE_FOCUS").is_ok_and(|v| v == "1");
+        self.pane = Some(host.open(&argv, focus)?);
         Ok(())
     }
 }
@@ -325,10 +344,6 @@ fn viewer_bin() -> String {
         .filter(|p| p.exists())
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|| "volvelle".into())
-}
-
-fn shell_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', r"'\''"))
 }
 
 #[cfg(test)]

@@ -2,6 +2,7 @@
 //! the surface needed here (initialize, tools/list, tools/call) is small
 //! enough to implement directly.
 
+mod host;
 mod log;
 mod session;
 mod viewer;
@@ -12,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
 use volvelle_schema::library::{self, By, Entry, Library, Origin, Scope};
-use volvelle_schema::{Event, Node, Op, PatternInfo, Request};
+use volvelle_schema::{Event, Layout, Node, Op, PatternInfo, Request};
 
 use log::{Kind, Log};
 use session::{Monitor, Refusal};
@@ -22,6 +23,9 @@ const DEFAULT_WAIT_MS: u64 = 60_000;
 const MAX_WAIT_MS: u64 = 300_000;
 /// How long `update` waits for the viewer to say it applied a patch.
 const UPDATE_ACK_MS: u64 = 2_000;
+/// How long `render` waits for the viewer's draw before answering without
+/// `layout`. A viewer that predates the acknowledgement never sends one.
+const RENDER_ACK_MS: u64 = 1_000;
 
 const INSTRUCTIONS: &str = "volvelle draws terminal UIs in a pane beside you, so you can show \
 things to the user and ask them structured questions. Compose a spec from the fixed atom \
@@ -49,7 +53,10 @@ id, answering with the node id), input, \
 select (multi optional), toggle, button, progress, divider, pattern. Interactive atoms need \
 unique ids without `:`. Buttons submit every field's value. Pass exactly one of `spec` or \
 `saved`, a name from `library`; prefer `saved` when one fits, as it sends no spec. Returns the JSON Schema of the \
-eventual answer. Data binding: text, markdown, progress, list, table, input, toggle, \
+eventual answer, and `layout` from the viewer's draw: the usable `pane` size in cells, \
+`content_height`, `hidden_rows` when the view is taller than the pane and scrolls, and \
+`clipped`, the atoms that did not fit by spec path with a reason; no `clipped` means \
+everything fit, so fix what it lists or ask for `zoom`. Data binding: text, markdown, progress, list, table, input, toggle, \
 single select and graph take `bind`, a JSON Pointer into `data`, in place of their literal \
 (text, value, items, rows or a graph's `current` node id). Every bind must resolve to the type its atom needs. Bound fields write \
 the user's input back into the answer's `data`; change the data later with `update`.\n\nExample: \
@@ -96,6 +103,12 @@ struct Server {
     rendered: HashMap<String, Node>,
     /// The data document each bound view reads, as the viewer holds it.
     data: HashMap<String, Value>,
+    /// The layout last reported for each view, so `update` only repeats it
+    /// when it changes.
+    layouts: HashMap<String, Layout>,
+    /// Numbers each render, to match the viewer's acknowledgement to it.
+    renders: u64,
+    render_ack: Duration,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -109,6 +122,9 @@ fn main() -> anyhow::Result<()> {
         log: Log::from_env(),
         rendered: HashMap::new(),
         data: HashMap::new(),
+        layouts: HashMap::new(),
+        renders: 0,
+        render_ack: Duration::from_millis(RENDER_ACK_MS),
     };
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
@@ -205,17 +221,30 @@ impl Server {
             }
         }
         let spec_json = serde_json::to_value(&spec).unwrap_or(Value::Null);
+        self.renders += 1;
         self.viewer
             .send(&Request::Render {
                 view: view.clone(),
                 spec: spec.clone(),
                 data: data.clone(),
                 zoom,
+                ack: Some(self.renders),
             })
             .map_err(|e| e.to_string())
             .inspect_err(|e| self.log_error(Some(&view), e))?;
         self.rendered.insert(view.clone(), spec);
+        let layout = self
+            .viewer
+            .rendered(self.renders, Instant::now() + self.render_ack);
+        let layout_json = layout.as_ref().map(|l| json!(l));
+        match layout {
+            Some(layout) => self.layouts.insert(view.clone(), layout),
+            None => self.layouts.remove(&view),
+        };
         let mut body = vec![("spec", spec_json), ("interactive", interactive.into())];
+        if let Some(layout) = &layout_json {
+            body.push(("layout", layout.clone()));
+        }
         match data {
             Some(data) => {
                 body.push(("data", data.clone()));
@@ -236,7 +265,7 @@ impl Server {
         }
         self.log.record(Kind::Render, Some(&view), &body);
         self.monitor.rendered(&view, interactive, pattern);
-        Ok(match (interactive, bound) {
+        let mut out = match (interactive, bound) {
             (true, false) => json!({"view": view, "returns": returns, "next": "wait_event"}),
             (true, true) => {
                 json!({"view": view, "returns": returns, "next": "update, wait_event"})
@@ -247,7 +276,11 @@ impl Server {
             (false, true) => {
                 json!({"view": view, "display_only": true, "next": "update, render, close when done"})
             }
-        })
+        };
+        if let Some(layout) = layout_json {
+            out["layout"] = layout;
+        }
+        Ok(out)
     }
 
     /// Patches a bound view's data in place. The patch is applied to the
@@ -283,7 +316,7 @@ impl Server {
         // server's copy follows it either way.
         self.data.insert(view.clone(), data);
         let deadline = Instant::now() + Duration::from_millis(UPDATE_ACK_MS);
-        let Some(kept) = self.viewer.updated(&view, deadline) else {
+        let Some((kept, layout)) = self.viewer.updated(&view, deadline) else {
             let why = "the viewer did not acknowledge the update; allowed next: render";
             self.log_error(Some(&view), why);
             return Err(why.into());
@@ -294,6 +327,12 @@ impl Server {
         let mut out = json!({"view": view, "kept": kept, "next": next});
         if changed {
             out["returns"] = returns;
+        }
+        if let Some(layout) = layout
+            && self.layouts.get(&view) != Some(&layout)
+        {
+            out["layout"] = json!(layout);
+            self.layouts.insert(view, layout);
         }
         Ok(out)
     }
@@ -928,6 +967,9 @@ mod tests {
             library: library(&root),
             rendered: HashMap::new(),
             data: HashMap::new(),
+            layouts: HashMap::new(),
+            renders: 0,
+            render_ack: Duration::ZERO,
         };
         let text = |v: &Value| v["content"][0]["text"].as_str().unwrap().to_string();
 
@@ -1001,6 +1043,9 @@ mod tests {
             library,
             rendered: HashMap::new(),
             data: HashMap::new(),
+            layouts: HashMap::new(),
+            renders: 0,
+            render_ack: Duration::ZERO,
         };
         (server, fake)
     }
@@ -1231,6 +1276,9 @@ mod tests {
             library: library(root),
             rendered: HashMap::new(),
             data: HashMap::new(),
+            layouts: HashMap::new(),
+            renders: 0,
+            render_ack: Duration::ZERO,
         };
         (server, fake)
     }
@@ -1417,6 +1465,52 @@ mod tests {
             (&json!("h"), &good, &json!(["/name"]))
         );
         assert_eq!(recs[8]["answer"]["data"]["name"], "Ada!");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn render_and_update_pass_the_viewers_layout_through() {
+        let root = temp("layout");
+        let fits = json!({"pane": {"width": 40, "height": 10}, "content_height": 4});
+        let clipped = json!({"pane": {"width": 40, "height": 10}, "content_height": 14,
+            "hidden_rows": 4,
+            "clipped": [{"path": "/children/2", "reason": "list: shrunk to 3 of 9 rows, scrolls inside"}]});
+        let stale = json!({"type": "rendered", "view": "h", "ack": 7, "layout": clipped});
+        let drawn = json!({"type": "rendered", "view": "h", "ack": 1, "layout": fits});
+        let same = json!({"type": "updated", "view": "h", "kept": [], "layout": fits});
+        let grown = json!({"type": "updated", "view": "h", "kept": [], "layout": clipped});
+        let replies = vec![vec![stale, drawn], vec![same], vec![grown], vec![]];
+        let (mut server, fake) = scripted(&root, replies);
+        server.render_ack = Duration::from_secs(5);
+        let args = json!({"view": "h", "spec": hero(), "data": hero_data()});
+        let shown = reply(&server.call("render", &args)).unwrap();
+        assert_eq!(shown["layout"], fits, "matched by ack, not by arrival");
+        let patch = json!([{"op": "add", "path": "/bag/-", "value": "torch"}]);
+        let args = json!({"view": "h", "patch": patch});
+        let first = reply(&server.call("update", &args)).unwrap();
+        assert!(
+            first.get("layout").is_none(),
+            "unchanged layouts are not repeated"
+        );
+        let second = reply(&server.call("update", &args)).unwrap();
+        assert_eq!(second["layout"], clipped);
+
+        // A viewer that never acknowledges costs the wait and nothing else.
+        server.render_ack = Duration::from_millis(20);
+        let plain = json!({"view": "p", "spec": {"type": "text", "text": "hi"}});
+        let shown = reply(&server.call("render", &plain)).unwrap();
+        assert_eq!(
+            shown,
+            json!({"view": "p", "display_only": true, "next": "render to update, close when done"})
+        );
+        let requests = fake.join().unwrap();
+        assert_eq!(
+            (&requests[0]["ack"], &requests[3]["ack"]),
+            (&json!(1), &json!(2))
+        );
+        let recs = records(&root);
+        assert_eq!(recs[1]["layout"], fits);
+        assert!(recs[4].get("layout").is_none());
         fs::remove_dir_all(root).unwrap();
     }
 

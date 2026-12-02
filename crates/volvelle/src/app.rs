@@ -84,6 +84,8 @@ pub struct App {
     /// This viewer's herdr pane, recorded as a saved view's origin.
     pub pane: Option<String>,
     pub scroll: Scroll,
+    /// What the last draw of the spec came to.
+    pub layout: Option<volvelle_schema::Layout>,
     /// Ctrl-F and views that ask to fill the screen.
     pub zoom: Zoom,
     pub quit: bool,
