@@ -86,6 +86,8 @@ pub struct App {
     pub scroll: Scroll,
     /// What the last draw of the spec came to.
     pub layout: Option<volvelle_schema::Layout>,
+    /// What colour alone shows in the last draw, for `show --text`.
+    pub marks: Vec<crate::draw::Mark>,
     /// Ctrl-F and views that ask to fill the screen.
     pub zoom: Zoom,
     pub quit: bool,

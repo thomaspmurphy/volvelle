@@ -49,6 +49,56 @@ pub fn tone(t: Tone) -> Style {
     Style::new().fg(color)
 }
 
+/// Background of a progress bar's unfilled part. `show --text` draws a
+/// track over spaces in this colour, so nothing else may use it as a
+/// background.
+pub const TRACK: Color = Color::Black;
+
+/// What only colour and style tell the user, recorded at each draw in screen
+/// coordinates so `show --text` can spell it out. The viewer never reads it.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Mark {
+    /// The focused atom or button. `name` is a button's label.
+    Focus { at: Rect, name: Option<String> },
+    /// An empty input's first row, whose first `len` cells show the
+    /// placeholder.
+    Placeholder { row: Rect, len: u16 },
+    /// A tone, a disabled button or a graph's current node, said beside the
+    /// first row of `at`.
+    Note {
+        at: Rect,
+        name: Option<String>,
+        what: &'static str,
+    },
+}
+
+impl Mark {
+    fn area(&self) -> Rect {
+        match self {
+            Mark::Focus { at, .. } | Mark::Note { at, .. } => *at,
+            Mark::Placeholder { row, .. } => *row,
+        }
+    }
+
+    fn area_mut(&mut self) -> &mut Rect {
+        match self {
+            Mark::Focus { at, .. } | Mark::Note { at, .. } => at,
+            Mark::Placeholder { row, .. } => row,
+        }
+    }
+}
+
+/// The tones that carry meaning in text output. Accent and muted only
+/// emphasise.
+fn tone_word(t: Tone) -> Option<&'static str> {
+    match t {
+        Tone::Success => Some("success"),
+        Tone::Warning => Some("warning"),
+        Tone::Error => Some("error"),
+        Tone::Normal | Tone::Muted | Tone::Accent => None,
+    }
+}
+
 /// Cells between a table's columns.
 const TABLE_GAP: u16 = 2;
 /// Width of the `› ` marker beside a selectable row.
@@ -74,6 +124,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
 fn draw_body(frame: &mut Frame, app: &mut App, body: Rect, status: Rect) {
     let Some(spec) = &app.spec else {
         app.layout = None;
+        app.marks.clear();
         let [_, mid, _] = Layout::vertical([
             Constraint::Fill(1),
             Constraint::Length(1),
@@ -124,6 +175,17 @@ fn draw_body(frame: &mut Frame, app: &mut App, body: Rect, status: Rect) {
         frame.set_cursor_position((body.x + p.x, body.y + p.y - offset));
     }
     app.scroll.offset = offset;
+    app.marks = canvas
+        .marks
+        .into_iter()
+        .filter(|m| (offset..offset + rows).contains(&m.area().y))
+        .map(|mut m| {
+            let r = m.area_mut();
+            r.x += body.x;
+            r.y = body.y + r.y - offset;
+            m
+        })
+        .collect();
     let mut clipped = canvas.clipped;
     let more = clipped
         .len()
@@ -501,6 +563,7 @@ struct Canvas {
     path: Vec<usize>,
     /// What did not fit its area, for the layout diagnostics.
     clipped: Vec<Clip>,
+    marks: Vec<Mark>,
 }
 
 impl Canvas {
@@ -514,6 +577,7 @@ impl Canvas {
             pans: Vec::new(),
             path: Vec::new(),
             clipped: Vec::new(),
+            marks: Vec::new(),
         }
     }
 
@@ -643,6 +707,12 @@ fn node(f: &mut Canvas, area: Rect, n: &Node, app: &App) {
     }
     if n.id().is_some_and(|id| app.is_focused(id)) {
         f.focus = Some(area);
+        if !matches!(n, Node::Button(_)) {
+            f.marks.push(Mark::Focus {
+                at: area,
+                name: None,
+            });
+        }
     }
     clip_height(f, area, n, app);
     match n {
@@ -691,6 +761,7 @@ fn node(f: &mut Canvas, area: Rect, n: &Node, app: &App) {
                 .wrap(Wrap { trim: false });
             clip_wrap(f, area, "text", &p, &lines);
             f.render_widget(p, area);
+            note_tone(f, area, None, t.tone);
         }
         Node::Markdown(m) => {
             let lines = markdown::lines(m.text());
@@ -843,8 +914,9 @@ fn node(f: &mut Canvas, area: Rect, n: &Node, app: &App) {
             let gauge = Gauge::default()
                 .ratio(p.value().clamp(0.0, 1.0))
                 .label(label)
-                .gauge_style(Style::new().fg(color).bg(Color::Black));
+                .gauge_style(Style::new().fg(color).bg(TRACK));
             f.render_widget(gauge, Rect { height: 1, ..area });
+            note_tone(f, area, p.label.clone(), p.tone);
         }
         Node::Divider(d) => {
             let mut block = Block::new()
@@ -910,6 +982,27 @@ fn graph_view(f: &mut Canvas, area: Rect, g: &volvelle_schema::GraphNode, app: &
     }
     let lines = graph::lines(g, &p, app);
     f.render_widget(Paragraph::new(lines).scroll((pan.1, pan.0)), inner);
+    for (v, b) in g.nodes.iter().zip(&p.boxes) {
+        let (cx, cy) = b.center();
+        let (Some(x), Some(y)) = (
+            cx.checked_sub(pan.0 as usize),
+            cy.checked_sub(pan.1 as usize),
+        ) else {
+            continue;
+        };
+        if x >= inner.width as usize || y >= inner.height as usize {
+            continue;
+        }
+        let at = Rect::new(inner.x + x as u16, inner.y + y as u16, 1, 1);
+        if !v.inert && g.current.as_deref() == Some(v.id.as_str()) {
+            f.marks.push(Mark::Note {
+                at,
+                name: Some(v.label().to_string()),
+                what: "current",
+            });
+        }
+        note_tone(f, at, Some(v.label().to_string()), v.tone);
+    }
 }
 
 /// The list takes a third of the width, the preview the rest.
@@ -1031,6 +1124,7 @@ fn confirm(f: &mut Canvas, area: Rect, c: &ConfirmDestructive, app: &App) {
             .wrap(Wrap { trim: false }),
         consequence,
     );
+    note_tone(f, consequence, None, Tone::Error);
     if let Some(r) = &c.require_typing {
         let input = Node::Input(InputNode {
             id: app::part(&c.id, "typing"),
@@ -1082,6 +1176,13 @@ fn text_field(
     let top = follow(top, Some((line, 1)), rows, value.split('\n').count());
     f.tops.push((i.id.clone(), top));
     let skip = (col + 1).saturating_sub(area.width as usize);
+    let placeholder = i.placeholder.as_deref().unwrap_or_default();
+    if value.is_empty() && !placeholder.is_empty() {
+        f.marks.push(Mark::Placeholder {
+            row: Rect { height: 1, ..area },
+            len: (Line::from(placeholder).width() as u16).min(area.width),
+        });
+    }
     let lines: Vec<Line> = if value.is_empty() {
         vec![Line::styled(
             i.placeholder.clone().unwrap_or_default(),
@@ -1105,6 +1206,15 @@ fn text_field(
     f.render_widget(Paragraph::new(lines), area);
     if focused {
         f.set_cursor_position((area.x + (col - skip) as u16, area.y + (line - top) as u16));
+    }
+}
+
+fn note_tone(f: &mut Canvas, at: Rect, name: Option<String>, t: Tone) {
+    if let Some(what) = tone_word(t)
+        && at.width > 0
+        && at.height > 0
+    {
+        f.marks.push(Mark::Note { at, name, what });
     }
 }
 
@@ -1232,11 +1342,34 @@ fn buttons(f: &mut Canvas, area: Rect, run: &[&Node], app: &App) {
         f.focus = Some(Rect { height: 1, ..area });
     }
     let mut spans = Vec::new();
+    let mut x = area.x;
     for (i, n) in run.iter().enumerate() {
         let Node::Button(b) = n else { continue };
         if i > 0 {
             spans.push(Span::raw("  "));
+            x = x.saturating_add(2);
         }
+        let shown = format!("[ {} ]", b.label);
+        let width = Line::from(shown.as_str()).width() as u16;
+        if x < area.right() {
+            let at = Rect::new(x, area.y, width.min(area.right() - x), 1);
+            let name = Some(b.label.clone());
+            if app.is_focused(&b.id) {
+                f.marks.push(Mark::Focus {
+                    at,
+                    name: name.clone(),
+                });
+            }
+            note_tone(f, at, name.clone(), b.tone);
+            if !app.enabled(&b.id) {
+                f.marks.push(Mark::Note {
+                    at,
+                    name,
+                    what: "disabled",
+                });
+            }
+        }
+        x = x.saturating_add(width);
         let base = tone(b.tone);
         let span = if !app.enabled(&b.id) {
             let style = if app.is_focused(&b.id) {
